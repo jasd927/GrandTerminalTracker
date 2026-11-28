@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "935615516975",
+    "project_id": "grandterminaltracker",
+    "storage_bucket": "grandterminaltracker.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:935615516975:android:4b55d37aacd83e34d011da",
+        "android_client_info": {
+          "package_name": "com.example.grandterminaltracker"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAhKBFtvF7m8KOYu6WOFLB6uTP4kz4OkF0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
