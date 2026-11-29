@@ -3,11 +3,15 @@ package com.example.grandterminaltracker
 import android.annotation.SuppressLint
 import android.app.*
 import android.content.Intent
+import android.location.Location
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.google.android.gms.location.*
+import com.google.android.gms.tasks.CancellationTokenSource
 import com.google.firebase.database.FirebaseDatabase
 
 class LocationTrackingService : Service() {
@@ -17,6 +21,7 @@ class LocationTrackingService : Service() {
     private var busId: String = ""
     private var busName: String = ""
     private var bodyNumber: String = ""
+    private val dbUrl = "https://grandterminaltracker-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
     override fun onCreate() {
         super.onCreate()
@@ -30,30 +35,36 @@ class LocationTrackingService : Service() {
         busId = "${busName.replace(" ", "_")}_$bodyNumber"
 
         startForeground(101, createNotification("$busName #$bodyNumber"))
+        showToast("Acquiring GPS fix for $busName #$bodyNumber...")
 
-        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2000L)
+        fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+            if (loc != null) {
+                pushLocationToFirebase(loc, isFirst = true)
+            } else {
+                val cts = CancellationTokenSource()
+                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token)
+                    .addOnSuccessListener { freshLoc ->
+                        if (freshLoc != null) {
+                            pushLocationToFirebase(freshLoc, isFirst = true)
+                        } else {
+                            showToast("GPS returned null — turn ON Location & Google Location Accuracy")
+                        }
+                    }
+                    .addOnFailureListener { e ->
+                        showToast("GPS Error: ${e.message}")
+                    }
+            }
+        }
+
+        val locationRequest = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 2000L)
             .setMinUpdateIntervalMillis(1000L)
+            .setMinUpdateDistanceMeters(0f)
             .build()
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
-                val speedKmh = loc.speed * 3.6
-
-                val telemetry = BusTelemetry(
-                    busId = busId,
-                    busName = busName,
-                    bodyNumber = bodyNumber,
-                    latitude = loc.latitude,
-                    longitude = loc.longitude,
-                    speedKmh = speedKmh,
-                    lastUpdated = System.currentTimeMillis()
-                )
-
-                FirebaseDatabase.getInstance()
-                    .getReference("active_buses")
-                    .child(busId)
-                    .setValue(telemetry)
+                pushLocationToFirebase(loc, isFirst = false)
             }
         }
 
@@ -64,6 +75,39 @@ class LocationTrackingService : Service() {
         )
 
         return START_STICKY
+    }
+
+    private fun pushLocationToFirebase(loc: Location, isFirst: Boolean) {
+        val speedKmh = if (loc.hasSpeed()) loc.speed * 3.6 else 0.0
+
+        val telemetry = BusTelemetry(
+            busId = busId,
+            busName = busName,
+            bodyNumber = bodyNumber,
+            latitude = loc.latitude,
+            longitude = loc.longitude,
+            speedKmh = speedKmh,
+            lastUpdated = System.currentTimeMillis()
+        )
+
+        FirebaseDatabase.getInstance(dbUrl)
+            .getReference("active_buses")
+            .child(busId)
+            .setValue(telemetry)
+            .addOnSuccessListener {
+                if (isFirst) {
+                    showToast("LIVE in Firebase! ($busName #$bodyNumber)")
+                }
+            }
+            .addOnFailureListener { e ->
+                showToast("Firebase Error: ${e.message}")
+            }
+    }
+
+    private fun showToast(message: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun createNotification(busLabel: String): Notification {
@@ -91,7 +135,10 @@ class LocationTrackingService : Service() {
             fusedLocationClient.removeLocationUpdates(locationCallback)
         }
         if (busId.isNotEmpty()) {
-            FirebaseDatabase.getInstance().getReference("active_buses").child(busId).removeValue()
+            FirebaseDatabase.getInstance(dbUrl)
+                .getReference("active_buses")
+                .child(busId)
+                .removeValue()
         }
     }
 
