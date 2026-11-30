@@ -21,6 +21,7 @@ class LocationTrackingService : Service() {
     private var busId: String = ""
     private var busName: String = ""
     private var bodyNumber: String = ""
+    private var isStopped = false
     private val dbUrl = "https://grandterminaltracker-default-rtdb.asia-southeast1.firebasedatabase.app/"
 
     override fun onCreate() {
@@ -30,28 +31,28 @@ class LocationTrackingService : Service() {
 
     @SuppressLint("MissingPermission")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "ACTION_STOP") {
+            cleanupAndStop()
+            return START_NOT_STICKY
+        }
+
+        isStopped = false
         busName = intent?.getStringExtra("BUS_NAME") ?: "Bus"
         bodyNumber = intent?.getStringExtra("BODY_NUMBER") ?: "0000"
-        busId = "${busName.replace(" ", "_")}_$bodyNumber"
+        busId = intent?.getStringExtra("BUS_ID") ?: "${busName.replace(" ", "_")}_$bodyNumber"
 
         startForeground(101, createNotification("$busName #$bodyNumber"))
-        showToast("Acquiring GPS fix for $busName #$bodyNumber...")
 
         fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
-            if (loc != null) {
+            if (loc != null && !isStopped) {
                 pushLocationToFirebase(loc, isFirst = true)
-            } else {
+            } else if (!isStopped) {
                 val cts = CancellationTokenSource()
                 fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token)
                     .addOnSuccessListener { freshLoc ->
-                        if (freshLoc != null) {
+                        if (freshLoc != null && !isStopped) {
                             pushLocationToFirebase(freshLoc, isFirst = true)
-                        } else {
-                            showToast("GPS returned null — turn ON Location & Google Location Accuracy")
                         }
-                    }
-                    .addOnFailureListener { e ->
-                        showToast("GPS Error: ${e.message}")
                     }
             }
         }
@@ -63,6 +64,7 @@ class LocationTrackingService : Service() {
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
+                if (isStopped) return
                 val loc = result.lastLocation ?: return
                 pushLocationToFirebase(loc, isFirst = false)
             }
@@ -78,6 +80,7 @@ class LocationTrackingService : Service() {
     }
 
     private fun pushLocationToFirebase(loc: Location, isFirst: Boolean) {
+        if (isStopped || busId.isEmpty()) return
         val speedKmh = if (loc.hasSpeed()) loc.speed * 3.6 else 0.0
 
         val telemetry = BusTelemetry(
@@ -95,18 +98,30 @@ class LocationTrackingService : Service() {
             .child(busId)
             .setValue(telemetry)
             .addOnSuccessListener {
-                if (isFirst) {
+                if (isFirst && !isStopped) {
                     showToast("LIVE in Firebase! ($busName #$bodyNumber)")
                 }
             }
-            .addOnFailureListener { e ->
-                showToast("Firebase Error: ${e.message}")
-            }
+    }
+
+    private fun cleanupAndStop() {
+        isStopped = true
+        if (::locationCallback.isInitialized) {
+            fusedLocationClient.removeLocationUpdates(locationCallback)
+        }
+        if (busId.isNotEmpty()) {
+            FirebaseDatabase.getInstance(dbUrl)
+                .getReference("active_buses")
+                .child(busId)
+                .removeValue()
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun showToast(message: String) {
         Handler(Looper.getMainLooper()).post {
-            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -130,7 +145,7 @@ class LocationTrackingService : Service() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        isStopped = true
         if (::locationCallback.isInitialized) {
             fusedLocationClient.removeLocationUpdates(locationCallback)
         }
@@ -140,6 +155,7 @@ class LocationTrackingService : Service() {
                 .child(busId)
                 .removeValue()
         }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

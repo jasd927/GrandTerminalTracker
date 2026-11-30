@@ -2,6 +2,7 @@ package com.example.grandterminaltracker
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
@@ -19,6 +20,7 @@ import com.google.firebase.database.FirebaseDatabase
 class DriverActivity : AppCompatActivity() {
 
     private var isBroadcasting = false
+    private var activeBusId = ""
     private lateinit var etBusName: EditText
     private lateinit var etBodyNumber: EditText
     private lateinit var btnToggle: Button
@@ -49,9 +51,40 @@ class DriverActivity : AppCompatActivity() {
         btnToggle = findViewById(R.id.btnToggleBroadcast)
         tvStatus = findViewById(R.id.tvDriverStatus)
 
+        restoreBroadcastState()
+
         btnToggle.setOnClickListener {
             if (!isBroadcasting) checkPermissionsAndStart() else stopTrackingService()
         }
+    }
+
+    private fun restoreBroadcastState() {
+        val prefs = getSharedPreferences("DriverBroadcastPrefs", Context.MODE_PRIVATE)
+        val savedBroadcasting = prefs.getBoolean("IS_BROADCASTING", false)
+        activeBusId = prefs.getString("BUS_ID", "") ?: ""
+        val savedName = prefs.getString("BUS_NAME", "") ?: ""
+        val savedNumber = prefs.getString("BODY_NUMBER", "") ?: ""
+
+        if (savedBroadcasting && activeBusId.isNotEmpty()) {
+            isBroadcasting = true
+            etBusName.setText(savedName)
+            etBodyNumber.setText(savedNumber)
+            etBusName.isEnabled = false
+            etBodyNumber.isEnabled = false
+            btnToggle.text = "Stop Trip Broadcast"
+            tvStatus.text = "Status: LIVE Broadcasting ($savedName #$savedNumber)"
+            startForegroundLocationUpdates(activeBusId, savedName, savedNumber)
+        }
+    }
+
+    private fun saveBroadcastState(broadcasting: Boolean, busId: String, name: String, number: String) {
+        getSharedPreferences("DriverBroadcastPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("IS_BROADCASTING", broadcasting)
+            .putString("BUS_ID", busId)
+            .putString("BUS_NAME", name)
+            .putString("BODY_NUMBER", number)
+            .apply()
     }
 
     private fun checkPermissionsAndStart() {
@@ -84,19 +117,28 @@ class DriverActivity : AppCompatActivity() {
         val number = etBodyNumber.text.toString().trim()
         val busId = "${name.replace(" ", "_")}_$number"
 
+        isBroadcasting = true
+        activeBusId = busId
+        saveBroadcastState(true, busId, name, number)
+
+        etBusName.isEnabled = false
+        etBodyNumber.isEnabled = false
+        btnToggle.text = "Stop Trip Broadcast"
+        tvStatus.text = "Status: LIVE Broadcasting ($name #$number)"
+
         fusedClient.lastLocation.addOnSuccessListener { loc ->
-            if (loc != null) {
+            if (loc != null && isBroadcasting) {
                 uploadPoint(busId, name, number, loc, showToast = true)
-            } else {
+            } else if (isBroadcasting) {
                 val cts = CancellationTokenSource()
                 fusedClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token)
                     .addOnSuccessListener { freshLoc ->
-                        if (freshLoc != null) {
+                        if (freshLoc != null && isBroadcasting) {
                             uploadPoint(busId, name, number, freshLoc, showToast = true)
-                        } else {
+                        } else if (isBroadcasting) {
                             Toast.makeText(
                                 this,
-                                "Please turn ON Location & Google Location Accuracy in Settings!",
+                                "Turn ON Phone Location (GPS) in quick settings!",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -104,18 +146,7 @@ class DriverActivity : AppCompatActivity() {
             }
         }
 
-        val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 2000L)
-            .setMinUpdateIntervalMillis(1000L)
-            .setMinUpdateDistanceMeters(0f)
-            .build()
-
-        foregroundCallback = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) {
-                val loc = result.lastLocation ?: return
-                uploadPoint(busId, name, number, loc, showToast = false)
-            }
-        }
-        fusedClient.requestLocationUpdates(req, foregroundCallback!!, Looper.getMainLooper())
+        startForegroundLocationUpdates(busId, name, number)
 
         val serviceIntent = Intent(this, LocationTrackingService::class.java).apply {
             putExtra("BUS_ID", busId)
@@ -123,12 +154,24 @@ class DriverActivity : AppCompatActivity() {
             putExtra("BODY_NUMBER", number)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
+    }
 
-        isBroadcasting = true
-        etBusName.isEnabled = false
-        etBodyNumber.isEnabled = false
-        btnToggle.text = "Stop Trip Broadcast"
-        tvStatus.text = "Status: LIVE Broadcasting ($name #$number)"
+    @SuppressLint("MissingPermission")
+    private fun startForegroundLocationUpdates(busId: String, name: String, number: String) {
+        foregroundCallback?.let { fusedClient.removeLocationUpdates(it) }
+        val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 2000L)
+            .setMinUpdateIntervalMillis(1000L)
+            .setMinUpdateDistanceMeters(0f)
+            .build()
+
+        foregroundCallback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                if (!isBroadcasting) return
+                val loc = result.lastLocation ?: return
+                uploadPoint(busId, name, number, loc, showToast = false)
+            }
+        }
+        fusedClient.requestLocationUpdates(req, foregroundCallback!!, Looper.getMainLooper())
     }
 
     private fun uploadPoint(
@@ -138,6 +181,7 @@ class DriverActivity : AppCompatActivity() {
         loc: Location,
         showToast: Boolean
     ) {
+        if (!isBroadcasting) return
         val speedKmh = if (loc.hasSpeed()) loc.speed * 3.6 else 0.0
         val telemetry = BusTelemetry(
             busId = busId,
@@ -153,7 +197,7 @@ class DriverActivity : AppCompatActivity() {
             .child(busId)
             .setValue(telemetry)
             .addOnSuccessListener {
-                if (showToast) {
+                if (showToast && isBroadcasting) {
                     Toast.makeText(this, "LIVE in Firebase! ($name #$number)", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -165,10 +209,26 @@ class DriverActivity : AppCompatActivity() {
     }
 
     private fun stopTrackingService() {
+        val busToRemove = activeBusId
+        isBroadcasting = false
+        activeBusId = ""
+        saveBroadcastState(false, "", "", "")
+
         foregroundCallback?.let { fusedClient.removeLocationUpdates(it) }
         foregroundCallback = null
+
         stopService(Intent(this, LocationTrackingService::class.java))
-        isBroadcasting = false
+
+        if (busToRemove.isNotEmpty()) {
+            FirebaseDatabase.getInstance(dbUrl)
+                .getReference("active_buses")
+                .child(busToRemove)
+                .removeValue()
+                .addOnSuccessListener {
+                    Toast.makeText(this, "Trip Stopped & Removed from Map", Toast.LENGTH_SHORT).show()
+                }
+        }
+
         etBusName.isEnabled = true
         etBodyNumber.isEnabled = true
         btnToggle.text = "Start Trip Broadcast"
